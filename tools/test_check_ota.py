@@ -126,6 +126,22 @@ class FeedTest(unittest.TestCase):
             self.write("vanilla", rows)
             self.assertEqual(len(check(self.ota)), 2)
 
+    def test_download_page_filenames(self):
+        for edition, index, name in [
+            ("vanilla", 0, "F21-GApps-full.zip"),
+            ("gapps", 1, "F21-vanilla-from-100.zip"),
+            ("vanilla", 0, "F21-vanilla-from-100.zip"),
+            ("gapps", 0, "delta.zip"),
+            ("gapps", 0, "F21_Incremental_1.zip"),
+        ]:
+            with self.subTest(name=name):
+                rows = release(edition)
+                rows[0]["files"][index].update(filename=name, url=checker["BASE"] + "alpha/" + name)
+                self.write(edition, rows)
+                with self.assertRaisesRegex(ValueError, edition + r"\.json.*filename"):
+                    check(self.ota)
+                self.write(edition, release(edition))
+
     def test_bad_incremental(self):
         for change, message in [
             ({"size": 8192}, "smaller"), ({"size": 9000}, "smaller"),

@@ -231,6 +231,12 @@ def check_release(row, edition, urls, hashes):
         name, size = item["filename"], item["size"]
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}\.zip", name)
                 and not re.search("fastboot|private|test-keys", name, re.I), "expected public OTA ZIP")
+        # Match the filename checks in docs/downloads.js before publishing either feed.
+        other = "gapps" if edition == "vanilla" else "vanilla"
+        require(other not in name.lower(), "opposite edition in OTA filename")
+        if not index:
+            require(not re.search(r"(^|[_.-])(from|incremental|delta)[_.-]", name, re.I),
+                    "incremental label in full OTA filename")
         require(type(size) is int and 0 < size < 2**31, "invalid release asset size")
         url, digest = item["url"], item["sha256"]
         if not index:
