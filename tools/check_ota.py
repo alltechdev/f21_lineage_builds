@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Validate both F21 Pro OTA feeds and optionally compare them with GitHub Pages."""
+"""Validate F21 Pro OTA feeds against local ZIPs, GitHub releases or Pages."""
 
 import argparse
 import datetime
@@ -7,8 +7,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 from urllib.request import urlopen
+import zipfile
 
 BASE = "https://github.com/alltechdev/f21_lineage_builds/releases/download/"
 TARGET = {"f21_edition", "post_build", "post_build_incremental", "os_sdk_level", "os_patch_level"}
@@ -45,6 +47,64 @@ def check_ranges(text, size):
     require(p == start and end < q, "payload metadata must be a prefix of payload.bin")
     ordered = sorted(spans.values())
     require(all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])), "overlapping ZIP members")
+
+
+def verify_zip(path, item):
+    """Compare local headers, Android metadata and feed. Signatures and SHA-256 are separate."""
+    require(not any(p.is_symlink() for p in (*reversed(path.parents), path)), "unexpected symlink")
+    require(path.is_file() and path.stat().st_size == item["size"], "missing ZIP or wrong size")
+    meta = "META-INF/com/android/metadata"
+    with path.open("rb") as raw, zipfile.ZipFile(raw) as archive:
+        names = archive.namelist()
+        require(len(set(names)) == len(names) and "payload_metadata.bin" not in names and
+                all(e.orig_filename == e.filename and e.filename.isascii() for e in archive.infolist()),
+                "ambiguous ZIP members")
+        # Mirror Updater's Utils.getZipEntryOffset, which sums central directory
+        # fields. Padding or a data descriptor can change the actual local offset.
+        updater_offset = 0
+        for entry in archive.infolist():
+            updater_offset += 30 + len(entry.filename) + len(entry.extra)
+            if entry.filename == "payload.bin":
+                break
+            updater_offset += entry.compress_size
+
+        members = ["payload.bin", "payload_properties.txt"]
+        members.extend(n for n in ("apex_info.pb", "care_map.pb", "care_map.txt", "compatibility.zip")
+                       if n in names)
+        members.extend([meta, meta + ".pb"])
+        ranges = []
+        for name in members:
+            require(name in names, f"missing {name}")
+            entry = archive.getinfo(name)
+            raw.seek(entry.header_offset)
+            header = raw.read(30)
+            require(len(header) == 30 and header[:4] == b"PK\x03\x04", f"bad header for {name}")
+            flags, method = struct.unpack_from("<HH", header, 6)
+            n, extra = struct.unpack_from("<HH", header, 26)
+            require(method == entry.compress_type == zipfile.ZIP_STORED and
+                    flags == entry.flag_bits and not flags & 1 and raw.read(n) == name.encode() and
+                    entry.file_size == entry.compress_size, f"invalid stored member {name}")
+            if not flags & 8:  # No trailing data descriptor
+                require(struct.unpack_from("<II", header, 18) == (entry.compress_size, entry.file_size),
+                        f"wrong local size for {name}")
+            start = raw.tell() + extra
+            require(start + entry.file_size <= archive.start_dir, f"truncated {name}")
+            ranges.append(f"{Path(name).name}:{start}:{entry.file_size}")
+            if name == "payload.bin":
+                require(start == updater_offset, "Updater payload offset differs from local header")
+                require(entry.file_size >= 24, "short payload")
+                raw.seek(start)
+                magic, version, manifest, signature = struct.unpack(">4sQQI", raw.read(24))
+                require(magic == b"CrAU" and version == 2 and manifest and signature, "bad payload header")
+                prefix = f"payload_metadata.bin:{start}:{24 + manifest + signature},"
+
+        stream = ",".join(ranges)
+        require(item["ota_property_files"].rstrip(" ") == prefix + stream, "feed ranges differ from ZIP")
+        require(archive.getinfo(meta).file_size <= 65536, "oversized OTA metadata")
+        lines = archive.read(meta).decode().splitlines()
+        fields = unique([line.rstrip(" ").split("=", 1) for line in lines if line])
+        require(fields.get("ota-type") == "AB" and fields.get("ota-property-files") == prefix + stream
+                and fields.get("ota-streaming-property-files") == stream, "OTA metadata differs from ZIP")
 
 
 def check_build(fingerprint, incremental):
@@ -127,7 +187,7 @@ def verify_asset(item, assets):
     require(asset.get("digest") == "sha256:" + item["sha256"], "asset SHA-256 differs")
 
 
-def check(ota, live=False, assets=False):
+def check(ota, live=False, assets=False, zips=None):
     urls, hashes, results = set(), set(), []
     feeds, releases = {}, {}
     for edition in ("vanilla", "gapps"):
@@ -142,8 +202,14 @@ def check(ota, live=False, assets=False):
             require(type(rows) is list and len(rows) <= 1, "expected [] or one release")
             if rows:
                 check_release(rows[0], edition, urls, hashes)
+                files = rows[0]["files"]
+                if zips is not None:
+                    for item in files:
+                        try:
+                            verify_zip(zips / item["filename"], item)
+                        except (OSError, ValueError, zipfile.BadZipFile, struct.error) as error:
+                            raise ValueError(f"{item['filename']} — {error}") from error
                 if assets:
-                    files = rows[0]["files"]
                     tag = files[0]["url"].split("/")[-2]
                     if tag not in releases:
                         releases[tag] = published_assets(tag)
@@ -168,8 +234,10 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="compare both files with GitHub Pages")
     parser.add_argument("--assets", action="store_true",
                         help="check each ZIP against the public GitHub release before updating Pages")
+    parser.add_argument("--zips", type=Path, metavar="DIR",
+                        help="check feed ranges against local OTA ZIPs without verifying hashes or signatures")
     args = parser.parse_args()
     try:
-        print(*check(args.root / "docs" / "ota", args.live, args.assets), sep="\n")
+        print(*check(args.root / "docs" / "ota", args.live, args.assets, args.zips), sep="\n")
     except ValueError as exc:
         sys.exit(str(exc))

@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 import runpy
+import struct
 import tempfile
+import zipfile
 import unittest
 from unittest.mock import patch
 from io import BytesIO
@@ -25,6 +27,33 @@ def release(edition):
         name = f"F21-{edition}-{suffix}.zip"
         item.update(filename=name, url=checker["BASE"] + "alpha/" + name, sha256=digit * 64)
     return [dict(datetime=1798599999, type="unofficial", version="24.0", files=[full, delta])]
+
+
+def write_ota(path, item, padding=b"", signature=4, stale=False):
+    # Fixed-size metadata lets the second pass include its own range.
+    meta = "META-INF/com/android/metadata"
+    payload = struct.pack(">4sQQI", b"CrAU", 2, 8, signature) + bytes(128)
+    parts = {"payload.bin": payload, "payload_properties.txt": b"key=value",
+             "care_map.pb": b"map", meta: bytes(512), meta + ".pb": b"proto"}
+    for _ in range(2):
+        data = BytesIO()
+        data.write(padding)
+        ranges = []
+        with zipfile.ZipFile(data, "w") as archive:
+            for name, body in parts.items():
+                start = data.tell() + 30 + len(name)
+                if name == "payload.bin":
+                    prefix = f"payload_metadata.bin:{start}:36,"
+                ranges.append(f"{Path(name).name}:{start}:{len(body)}")
+                archive.writestr(name, body)
+        stream = ",".join(ranges)
+        metadata = (f"ota-type=AB\nota-property-files={prefix}{stream}  \n"
+                    f"ota-streaming-property-files={stream}").encode()
+        if stale:
+            metadata = metadata.replace(b":36,", b":35,")
+        parts[meta] = metadata.ljust(512)
+    path.write_bytes(data.getvalue())
+    item.update(size=len(data.getvalue()), ota_property_files=prefix + stream)
 
 
 class FeedTest(unittest.TestCase):
@@ -59,6 +88,30 @@ class FeedTest(unittest.TestCase):
                 self.write("vanilla", self.vanilla)
                 with self.assertRaisesRegex(ValueError, message):
                     check(self.ota)
+
+    def test_local_ranges(self):
+        self.write("gapps", [])
+        self.vanilla[0]["files"] = [self.full]
+        path = self.ota / self.full["filename"]
+        write_ota(path, self.full)
+        self.write("vanilla", self.vanilla)
+        self.assertEqual(check(self.ota, zips=self.ota), check(self.ota))
+        broken = bytearray(path.read_bytes())
+        struct.pack_into("<I", broken, 18, 1)
+        path.write_bytes(broken)
+        with self.assertRaisesRegex(ValueError, "wrong local size"):
+            check(self.ota, zips=self.ota)
+        for options, message in [({"stale": True}, "OTA metadata"), ({"signature": 5}, "feed ranges"),
+                                 ({"padding": b"pad"}, "Updater payload offset"), ({}, "feed ranges")]:
+            with self.subTest(options=options):
+                write_ota(path, self.full, **options)
+                if not options:
+                    text = self.full["ota_property_files"]
+                    self.full["ota_property_files"] = text.replace(":36,", ":35,")
+                self.write("vanilla", self.vanilla)
+                check(self.ota)
+                with self.assertRaisesRegex(ValueError, message):
+                    check(self.ota, zips=self.ota)
 
     def test_release_assets(self):
         self.write("vanilla", self.vanilla)
