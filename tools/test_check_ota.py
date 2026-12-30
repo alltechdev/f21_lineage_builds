@@ -60,6 +60,36 @@ class FeedTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     check(self.ota)
 
+    def test_release_assets(self):
+        self.write("vanilla", self.vanilla)
+        files = self.vanilla[0]["files"] + release("gapps")[0]["files"]
+        assets = [dict(name=f["filename"], state="uploaded", digest="sha256:" + f["sha256"],
+                       size=f["size"], browser_download_url=f["url"]) for f in files]
+        release_data = dict(tag_name="alpha", draft=False, prerelease=True, assets=assets)
+        calls = []
+
+        def serve(url, timeout):
+            calls.append(url)
+            buf = BytesIO(json.dumps(release_data).encode())
+            buf.url, buf.status = url, 200
+            return buf
+
+        with patch.dict(check.__globals__, urlopen=serve):
+            self.assertEqual(check(self.ota, assets=True), check(self.ota))
+            self.assertEqual(len(calls), 1)
+            for change in ({"digest": None}, {"digest": assets[0]["digest"]}, {"state": "new"},
+                           {"browser_download_url": self.full["url"]}, {"size": 1}, {"size": True}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    release_data["assets"] = assets[:-1] + [dict(assets[-1], **change)]
+                    check(self.ota, assets=True)
+            for listing in (assets[:-1], assets + [assets[1]]):
+                release_data["assets"] = listing
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    check(self.ota, assets=True)
+            release_data.update(draft=True, assets=assets)
+            with self.assertRaisesRegex(ValueError, "published GitHub release"):
+                check(self.ota, assets=True)
+
     def test_deployment(self):
         self.write("vanilla", self.vanilla)
         raw = (self.ota / "vanilla.json").read_bytes()

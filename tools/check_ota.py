@@ -105,9 +105,31 @@ def deployed(name, local):
         require(response.read(len(local) + 1) == local, "published feed differs from local file")
 
 
-def check(ota, live=False):
+def published_assets(tag):
+    # Use the public endpoint so a maintainer's draft access cannot hide a broken link.
+    url = "https://api.github.com/repos/alltechdev/f21_lineage_builds/releases/tags/" + tag
+    with urlopen(url, timeout=15) as response:
+        require(response.status == 200 and response.url == url, "unexpected GitHub response")
+        release = json.load(response, object_pairs_hook=unique)
+    require(isinstance(release, dict) and release.get("tag_name") == tag and
+            release.get("draft") is False and isinstance(release.get("assets"), list),
+            "expected a published GitHub release")
+    return release["assets"]
+
+
+def verify_asset(item, assets):
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == item["filename"]]
+    require(len(matches) == 1, "expected exactly one matching release asset")
+    asset = matches[0]
+    require(asset.get("state") == "uploaded" and asset.get("browser_download_url") == item["url"],
+            "release download unavailable or URL differs")
+    require(type(asset.get("size")) is int and asset["size"] == item["size"], "asset size differs")
+    require(asset.get("digest") == "sha256:" + item["sha256"], "asset SHA-256 differs")
+
+
+def check(ota, live=False, assets=False):
     urls, hashes, results = set(), set(), []
-    feeds = {}
+    feeds, releases = {}, {}
     for edition in ("vanilla", "gapps"):
         name = edition + ".json"
         try:
@@ -120,6 +142,13 @@ def check(ota, live=False):
             require(type(rows) is list and len(rows) <= 1, "expected [] or one release")
             if rows:
                 check_release(rows[0], edition, urls, hashes)
+                if assets:
+                    files = rows[0]["files"]
+                    tag = files[0]["url"].split("/")[-2]
+                    if tag not in releases:
+                        releases[tag] = published_assets(tag)
+                    for item in files:
+                        verify_asset(item, releases[tag])
             count = len(rows[0]["files"]) if rows else 0
             results.append(f"{name}  {count} ZIPs  sha256={hashlib.sha256(raw).hexdigest()}")
         except (OSError, ValueError, RecursionError) as error:
@@ -137,8 +166,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", type=Path, default=Path("."), help="builds repository root")
     parser.add_argument("--live", action="store_true", help="compare both files with GitHub Pages")
+    parser.add_argument("--assets", action="store_true",
+                        help="check each ZIP against the public GitHub release before updating Pages")
     args = parser.parse_args()
     try:
-        print(*check(args.root / "docs" / "ota", args.live), sep="\n")
+        print(*check(args.root / "docs" / "ota", args.live, args.assets), sep="\n")
     except ValueError as exc:
         sys.exit(str(exc))
