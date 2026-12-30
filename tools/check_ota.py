@@ -49,11 +49,106 @@ def check_ranges(text, size):
     require(all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])), "overlapping ZIP members")
 
 
-def verify_zip(path, item):
+def proto(data, fields, repeated=()):
+    """Read the bounded varints and length-delimited fields in Android 17 ota_metadata.proto."""
+    pos = 0
+
+    def number():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 63, 7):
+            require(pos < len(data), "truncated metadata.pb")
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                require(not shift or byte != 0, "noncanonical metadata.pb varint")
+                return value
+        raise ValueError("invalid metadata.pb varint")
+
+    result = {}
+    while pos < len(data):
+        tag = number()
+        require(tag in fields, "unsupported metadata.pb field or wire type")
+        name = fields[tag]
+        value = number()
+        if (tag & 7) == 2:
+            end = pos + value
+            require(end <= len(data), "truncated metadata.pb field")
+            value = data[pos:end]
+            pos = end
+        if name in repeated:
+            result.setdefault(name, []).append(value)
+        else:
+            require(name not in result, f"duplicate metadata.pb {name}")
+            result[name] = value
+    return result
+
+
+def check_state(data, item, stamp, role):
+    # Field keys include the protobuf wire type. F21 builds target a single device.
+    state = proto(data, {10: "device", 18: "build", 26: "incremental", 32: "timestamp",
+                         42: "sdk", 50: "patch", 58: "partitions"}, ("partitions",))
+    expected = {"device": b"f21pro"}
+    if role == "pre" and "pre_build" not in item:
+        require(state == expected, "full OTA has invalid source")
+        return
+    expected.update(build=item[role + "_build"].encode(),
+                    incremental=item[role + "_build_incremental"].encode())
+    if role == "post":
+        expected.update(timestamp=stamp, sdk=str(item["os_sdk_level"]).encode(),
+                        patch=item["os_patch_level"].encode())
+    elif "timestamp" in state:
+        expected["timestamp"] = stamp
+    partitions = state.pop("partitions", [])
+    require(state == expected, f"metadata.pb {role} build differs from feed")
+    # Android 17 normally omits the global precondition timestamp. F21's
+    # dynamic partitions carry the source version independently.
+    names = set()
+    for entry in partitions:
+        part = proto(entry, {10: "name", 18: "device", 26: "build", 34: "version"})
+        name = part.pop("name", None)
+        identity = dict(device=b"f21pro", build=expected["build"], version=str(stamp).encode())
+        require(name not in names and part == identity,
+                f"invalid {role} partition identity")
+        names.add(name)
+    dynamic = {b"product", b"system", b"vendor"}
+    require(dynamic <= names <= dynamic | {b"boot"}, f"invalid {role} partition set")
+
+
+def check_metadata(text, binary, item, stamp, stream, ranges):
+    props = {"ota-property-files": ranges, "ota-streaming-property-files": stream}
+    expected = {"ota-type": "AB", "ota-required-cache": "0", "pre-device": "f21pro",
+                "post-build": item["post_build"], "post-build-incremental": item["post_build_incremental"],
+                "post-sdk-level": str(item["os_sdk_level"]), "post-security-patch-level": item["os_patch_level"],
+                "post-timestamp": str(stamp), **props}
+    if "pre_build" in item:
+        expected.update({"pre-build": item["pre_build"], "pre-build-incremental": item["pre_build_incremental"]})
+    fields = unique([line.split("=", 1) for line in text.decode("ascii").splitlines() if line])
+    for key in props:
+        fields[key] = fields.get(key, "").rstrip(" ")
+    require(fields == expected, "OTA metadata differs from feed or ZIP")
+
+    ota = proto(binary, {8: "type", 16: "wipe", 24: "downgrade", 34: "properties", 42: "pre",
+                         50: "post", 56: "retrofit", 64: "cache", 72: "spl_downgrade"}, ("properties",))
+    require(ota.get("type") == 1 and not any(ota.get(k) for k in
+            ("wipe", "downgrade", "retrofit", "cache", "spl_downgrade")), "unsafe OTA metadata.pb")
+    pairs = []
+    for entry in ota.get("properties", []):
+        pair = proto(entry, {10: "key", 18: "value"})
+        require(pair.keys() == {"key", "value"}, "incomplete metadata.pb property")
+        pairs.append((pair["key"].decode("ascii"), pair["value"].decode("ascii").rstrip(" ")))
+    require(unique(pairs) == props, "metadata.pb ranges differ from ZIP")
+    check_state(ota.get("pre", b""), item, item.get("pre_timestamp"), "pre")
+    check_state(ota.get("post", b""), item, stamp, "post")
+
+
+def verify_zip(path, item, stamp):
     """Compare local headers, Android metadata and feed. Signatures and SHA-256 are separate."""
     require(not any(p.is_symlink() for p in (*reversed(path.parents), path)), "unexpected symlink")
     require(path.is_file() and path.stat().st_size == item["size"], "missing ZIP or wrong size")
     meta = "META-INF/com/android/metadata"
+    marker = "META-INF/com/android/f21-ota-edition"
     with path.open("rb") as raw, zipfile.ZipFile(raw) as archive:
         names = archive.namelist()
         require(len(set(names)) == len(names) and "payload_metadata.bin" not in names and
@@ -73,7 +168,7 @@ def verify_zip(path, item):
                        if n in names)
         members.extend([meta, meta + ".pb"])
         ranges = []
-        for name in members:
+        for name in [*members, marker]:
             require(name in names, f"missing {name}")
             entry = archive.getinfo(name)
             raw.seek(entry.header_offset)
@@ -89,6 +184,10 @@ def verify_zip(path, item):
                         f"wrong local size for {name}")
             start = raw.tell() + extra
             require(start + entry.file_size <= archive.start_dir, f"truncated {name}")
+            if name == marker:
+                expected = (item["f21_edition"] + "\n").encode()
+                require(entry.file_size == len(expected) and archive.read(entry) == expected, "wrong OTA edition")
+                continue
             ranges.append(f"{Path(name).name}:{start}:{entry.file_size}")
             if name == "payload.bin":
                 require(start == updater_offset, "Updater payload offset differs from local header")
@@ -100,11 +199,9 @@ def verify_zip(path, item):
 
         stream = ",".join(ranges)
         require(item["ota_property_files"].rstrip(" ") == prefix + stream, "feed ranges differ from ZIP")
-        require(archive.getinfo(meta).file_size <= 65536, "oversized OTA metadata")
-        lines = archive.read(meta).decode().splitlines()
-        fields = unique([line.rstrip(" ").split("=", 1) for line in lines if line])
-        require(fields.get("ota-type") == "AB" and fields.get("ota-property-files") == prefix + stream
-                and fields.get("ota-streaming-property-files") == stream, "OTA metadata differs from ZIP")
+        require(max(archive.getinfo(n).file_size for n in (meta, meta + ".pb")) <= 65536,
+                "oversized OTA metadata")
+        check_metadata(archive.read(meta), archive.read(meta + ".pb"), item, stamp, stream, prefix + stream)
 
 
 def check_build(fingerprint, incremental):
@@ -206,7 +303,7 @@ def check(ota, live=False, assets=False, zips=None):
                 if zips is not None:
                     for item in files:
                         try:
-                            verify_zip(zips / item["filename"], item)
+                            verify_zip(zips / item["filename"], item, rows[0]["datetime"])
                         except (OSError, ValueError, zipfile.BadZipFile, struct.error) as error:
                             raise ValueError(f"{item['filename']} — {error}") from error
                 if assets:
@@ -235,7 +332,8 @@ if __name__ == "__main__":
     parser.add_argument("--assets", action="store_true",
                         help="check each ZIP against the public GitHub release before updating Pages")
     parser.add_argument("--zips", type=Path, metavar="DIR",
-                        help="check feed ranges against local OTA ZIPs without verifying hashes or signatures")
+                        help="check edition, build metadata and ranges in local OTA ZIPs "
+                             "without verifying hashes or signatures")
     args = parser.parse_args()
     try:
         print(*check(args.root / "docs" / "ota", args.live, args.assets, args.zips), sep="\n")
